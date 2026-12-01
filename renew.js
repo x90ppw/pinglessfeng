@@ -171,14 +171,28 @@ async function renewServer(cookie, srv) {
   }
 }
 
+/** 從 /dashboard 頁面解析賬號顯示名 (頭像旁的 span) */
+async function fetchAccountName(cookie) {
+  try {
+    const res = await api(cookie, '/dashboard');
+    if (res.status !== 200) return null;
+    const html = await res.text();
+    const m = html.match(/User Avatar[\s\S]{0,300}?<span[^>]*>\s*([^<]+?)\s*<\/span>/);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 處理單一賬號, 回傳 HTML 行陣列 */
 async function processAccount(acc) {
-  const label = acc.name || '(未命名)';
   let cookie = acc.cookie || '';
   if (cookie && !/pingless\.sid=/i.test(cookie)) cookie = 'pingless.sid=' + cookie;
   if (!cookie) {
-    return [`🚫 <b>${esc(label)}</b>｜缺少 cookie`];
+    return [`🚫 <b>${esc(acc.name || '(未命名)')}</b>｜缺少 cookie`];
   }
+  // 賬號名以站方實際顯示為準: 配置沒寫就從面板頁面即時抓取
+  const label = acc.name || (await fetchAccountName(cookie)) || '(未命名)';
 
   // 1. 伺服器列表 (驗證 cookie)
   let servers;
