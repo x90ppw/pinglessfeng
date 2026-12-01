@@ -26,6 +26,11 @@ function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function bar(pct, n = 10) {
+  const f = Math.max(0, Math.min(n, Math.round((pct / 100) * n)));
+  return '█'.repeat(f) + '░'.repeat(n - f);
+}
+
 function nowCST() {
   // UTC+8 時間字串
   return new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC+8';
@@ -119,6 +124,9 @@ async function claimDaily(cookie, name) {
     // 有些情況直接回 JSON
     let j = {};
     try { j = JSON.parse(await res.text()); } catch {}
+    if (j.err === 'DISCORD_ONLY') {
+      return { claimed: false, amount: 0, discordOnly: true, note: '需在 Discord 領取（網頁端已停用）' };
+    }
     return { claimed: false, amount: 0, note: `領取失敗: ${esc(j.err || 'HTTP ' + res.status)}` };
   } catch (e) {
     return { claimed: false, amount: 0, note: `簽到異常: ${esc(e.message)}` };
@@ -165,12 +173,11 @@ async function renewServer(cookie, srv) {
 
 /** 處理單一賬號, 回傳 HTML 行陣列 */
 async function processAccount(acc) {
-  const lines = [];
   const label = acc.name || '(未命名)';
   let cookie = acc.cookie || '';
   if (cookie && !/pingless\.sid=/i.test(cookie)) cookie = 'pingless.sid=' + cookie;
   if (!cookie) {
-    return [`❌ <b>${esc(label)}</b>: 缺少 cookie`];
+    return [`🚫 <b>${esc(label)}</b>｜缺少 cookie`];
   }
 
   // 1. 伺服器列表 (驗證 cookie)
@@ -178,39 +185,58 @@ async function processAccount(acc) {
   try {
     servers = await listServers(cookie);
     if (Array.isArray(acc.servers) && acc.servers.length) {
-      // 配置裡明確指定了 server id 就以配置為準
       const want = new Set(acc.servers);
       const found = servers.filter((s) => want.has(s.id));
       servers = found.length ? found : acc.servers.map((id) => ({ id, numeric: '', name: id }));
     }
   } catch (e) {
-    return [`❌ <b>${esc(label)}</b>: ${e.authFail ? 'cookie 已失效, 請重新登入更新 Secret' : esc(e.message)}`];
+    return [`🚫 <b>${esc(label)}</b>｜${e.authFail ? 'cookie 已失效, 請重新登入更新 Secret' : esc(e.message)}`];
   }
 
   // 2. 餘額
   const balance = await getBalance(cookie);
-  const balStr = balance != null ? `${balance.toFixed(2)} Credits` : '未知';
 
   // 3. 每日簽到
   const daily = await claimDaily(cookie, label);
 
+  const lines = [];
+  lines.push(`👤 <b>${esc(label)}</b>`);
+  lines.push(balance != null
+    ? `💰 餘額：<b>${esc(balance.toFixed(2))}</b> Credits`
+    : `💰 餘額：未知`);
+  lines.push(daily.claimed
+    ? `🪙 每日簽到：<b>+${esc(daily.amount)} Credits</b>（${esc(daily.note)}）`
+    : daily.discordOnly
+      ? `🪙 每日簽到：⚠️ ${esc(daily.note)}`
+      : `🪙 每日簽到：${esc(daily.note)}`);
+
   // 4. 逐台伺服器處理續期
-  const srvLines = [];
   if (!servers.length) {
-    srvLines.push(`   ⚠️ 此賬號名下沒有伺服器`);
+    lines.push(``);
+    lines.push(`⚠️ 此賬號名下沒有伺服器`);
   }
   for (const srv of servers) {
     const r = await renewServer(cookie, srv);
-    const icon = r.renewed ? '✅' : 'ℹ️';
-    srvLines.push(`   ${icon} ${esc(srv.name)} (${esc(srv.id)}): ${r.note}`);
+    lines.push(``);
+    lines.push(`🖥 <b>${esc(srv.name)}</b>  <code>${esc(srv.id)}</code>`);
+    const st = r.status;
+    if (st && st.timeRemaining) {
+      const totalMs = st.timeRemaining.total ??
+        ((st.timeRemaining.hours || 0) * 3600 + (st.timeRemaining.minutes || 0) * 60) * 1000;
+      const periodH = st.config?.renewalPeriod ?? 48;
+      const pct = Math.max(0, Math.min(100, Math.round((totalMs / (periodH * 3600 * 1000)) * 100)));
+      const hh = st.timeRemaining.hours ?? 0;
+      const mm = String(st.timeRemaining.minutes ?? 0).padStart(2, '0');
+      lines.push(`⏳ 剩餘 <b>${hh}h${mm}m</b>  <code>${bar(pct)}</code> ${pct}%`);
+    }
+    if (r.renewed) {
+      lines.push(`✅ ${esc(r.note)}`);
+    } else if (/未達/.test(r.note)) {
+      lines.push(`💤 未進入續期窗口，進入後自動續期`);
+    } else {
+      lines.push(`ℹ️ ${esc(r.note)}`);
+    }
   }
-
-  lines.push(`👤 <b>${esc(label)}</b>`);
-  lines.push(`💰 餘額: ${esc(balStr)}`);
-  lines.push(daily.claimed
-    ? `🪙 每日簽到: <b>+${esc(daily.amount)} Credits</b> (${esc(daily.note)})`
-    : `🪙 每日簽到: ${esc(daily.note)}`);
-  lines.push(...srvLines);
   return lines;
 }
 
@@ -263,7 +289,7 @@ function parseAccounts() {
 async function main() {
   console.log(`=== Pingless 自動保活 ${nowCST()} ${FORCE_RENEW ? '(FORCE_RENEW)' : ''} ===`);
   const accounts = parseAccounts();
-  const bodyLines = [`🔄 <b>Pingless 自動保活報告</b>`, `🕐 ${esc(nowCST())}`, ``];
+  const bodyLines = [`🌐 <b>Pingless 保活報告</b>`, `🕐 <code>${esc(nowCST())}</code>`, `━━━━━━━━━━━━━━`, ``];
   let hadAuthFail = false;
 
   for (const acc of accounts) {
@@ -278,6 +304,10 @@ async function main() {
     await new Promise((r) => setTimeout(r, 1500)); // 賬號間隔, 避免請求過快
   }
 
+  bodyLines.push(`━━━━━━━━━━━━━━`);
+  bodyLines.push(hadAuthFail
+    ? `⚠️ 有賬號 cookie 失效，需要更新 Secret`
+    : `✅ 保活正常 · 每 6 小時自動檢查一次`);
   const report = bodyLines.join('\n');
   console.log('---- 報告 (純文本) ----');
   console.log(report.replace(/<[^>]+>/g, ''));
